@@ -39,10 +39,42 @@ def fetch(url: str) -> bytes:
         return r.read()
 
 
+SITE = "https://www.prodbymorpheus.com"
+LINK_RE = re.compile(r'<a\s[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.I | re.S)
+
+
+def _md_link(m: re.Match) -> str:
+    """<a href="/beat-store">go here</a> -> [go here](https://www.prodbymorpheus.com/beat-store)"""
+    url = html.unescape(m.group(1)).strip()
+    label = re.sub(r"<[^>]+>", "", m.group(2))
+    label = html.unescape(re.sub(r"\s+", " ", label)).strip().replace("[", "(").replace("]", ")")
+    if url.startswith("/"):
+        url = SITE + url
+    if not url.startswith(("http://", "https://")) or not label:
+        return label                                   # mailto:, #anchor etc. -> plain text
+    return f"[{label}]({url.replace(')', '%29')})"
+
+
 def strip_html(raw: str, limit: int = 280) -> str:
-    text = re.sub(r"<[^>]+>", " ", raw or "")
+    """HTML -> short Discord text; links stay clickable. `limit` counts only the visible text."""
+    text = LINK_RE.sub(_md_link, raw or "")
+    text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+    # cut by visible length, never in the middle of a link
+    out, visible = [], 0
+    for part in re.split(r"(\[[^\]]*\]\([^)]*\))", text):
+        if not part:
+            continue
+        is_link = part.startswith("[") and "](" in part
+        size = part.index("](") - 1 if is_link else len(part)
+        if visible + size > limit:
+            if not is_link:
+                out.append(part[: max(0, limit - visible - 1)].rstrip())
+            out.append("…")
+            break
+        out.append(part)
+        visible += size
+    return "".join(out).strip()
 
 
 def first_image(item: ET.Element, description: str) -> str | None:
