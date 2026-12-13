@@ -22,7 +22,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
-FEED_URL = os.environ.get("FEED_URL", "https://www.prodbymorpheus.com/new-beats?format=rss")
+FEED_URL = os.environ.get("FEED_URL") or "https://www.prodbymorpheus.com/new-beats?format=rss"
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 AVATAR = os.environ.get("TRINITY_AVATAR_URL", "").strip()
 ANNOUNCE_EXISTING = os.environ.get("ANNOUNCE_EXISTING", "0") == "1"
