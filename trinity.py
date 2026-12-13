@@ -9,7 +9,10 @@ Env vars:
   DISCORD_WEBHOOK_URL  (required)  webhook of the target channel
   FEED_URL             (optional)  default: https://www.prodbymorpheus.com/new-beats?format=rss
   TRINITY_AVATAR_URL   (optional)  image URL for Trinity's avatar
-  ANNOUNCE_EXISTING    (optional)  "1" = also post the posts that already exist on the first run
+
+Sync: seen.json remembers the Discord message of every post. Each run checks
+whether that message still exists - if it was deleted (or never posted), the
+post is sent again. Max MAX_PER_RUN posts per run, oldest first.
 """
 
 import html
@@ -25,7 +28,7 @@ from email.utils import parsedate_to_datetime
 FEED_URL = os.environ.get("FEED_URL") or "https://www.prodbymorpheus.com/new-beats?format=rss"
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
 AVATAR = os.environ.get("TRINITY_AVATAR_URL", "").strip()
-ANNOUNCE_EXISTING = os.environ.get("ANNOUNCE_EXISTING", "0") == "1"
+MAX_PER_RUN = 10
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.json")
 
 MATRIX_GREEN = 0x00FF41
@@ -108,20 +111,57 @@ def parse_feed(xml_bytes: bytes) -> list[dict]:
     return sorted(posts, key=ts)
 
 
-def load_seen() -> set[str]:
+def load_state() -> dict[str, str | None]:
+    """{post_id: discord_message_id}. Old format (plain list) -> ids without message = not in channel."""
     if not os.path.exists(STATE_FILE):
-        return None
+        return {}
     with open(STATE_FILE, encoding="utf-8") as f:
-        return set(json.load(f))
+        data = json.load(f)
+    if isinstance(data, list):
+        return {pid: None for pid in data}
+    return data
 
 
-def save_seen(seen: set[str]) -> None:
+def save_state(state: dict) -> None:
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(seen), f, indent=2)
+        json.dump(dict(sorted(state.items())), f, indent=2)
         f.write("\n")
 
 
-def send(post: dict) -> None:
+def _webhook(path: str = "", query: str = "") -> str:
+    base, _, q = WEBHOOK.partition("?")
+    q = "&".join(x for x in (q, query) if x)
+    return base.rstrip("/") + path + ("?" + q if q else "")
+
+
+def _request(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, bytes]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    for _ in range(4):
+        req = urllib.request.Request(url, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            if e.code == 429:                            # rate limited -> wait and retry
+                time.sleep(float(json.loads(body or b"{}").get("retry_after", 2)) + 0.5)
+                continue
+            return e.code, body
+    return 429, b""
+
+
+def message_exists(message_id: str) -> bool | None:
+    """True = still in the channel, False = deleted, None = couldn't tell (then do nothing)."""
+    code, _ = _request(_webhook(f"/messages/{message_id}"))
+    if code == 200:
+        return True
+    if code == 404:
+        return False
+    return None
+
+
+def send(post: dict) -> str:
     embed = {
         "title": post["title"][:256],
         "url": post["link"],
@@ -135,7 +175,6 @@ def send(post: dict) -> None:
         embed["timestamp"] = parsedate_to_datetime(post["date"]).isoformat()
     except Exception:
         pass
-
     payload = {
         "username": "Trinity",
         "content": f"Wake up… a new drop just hit the grid.\n{post['link']}",
@@ -144,23 +183,13 @@ def send(post: dict) -> None:
     }
     if AVATAR:
         payload["avatar_url"] = AVATAR
-
-    data = json.dumps(payload).encode("utf-8")
-    for attempt in range(3):
-        req = urllib.request.Request(
-            WEBHOOK, data=data, method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": UA},
-        )
-        try:
-            urllib.request.urlopen(req, timeout=30)
-            return
-        except urllib.error.HTTPError as e:
-            if e.code == 429:  # rate limited
-                wait = float(json.loads(e.read() or b"{}").get("retry_after", 2))
-                time.sleep(wait + 0.5)
-                continue
-            raise
-    raise RuntimeError("Discord kept rate-limiting, giving up for this run")
+    code, body = _request(_webhook(query="wait=true"), "POST", payload)   # wait=true -> Discord returns the message
+    if code not in (200, 204):
+        raise RuntimeError(f"Discord answered {code}: {body[:200]!r}")
+    try:
+        return json.loads(body)["id"]
+    except Exception:
+        return None
 
 
 def main() -> int:
@@ -168,26 +197,27 @@ def main() -> int:
         print("DISCORD_WEBHOOK_URL is not set", file=sys.stderr)
         return 1
 
-    posts = parse_feed(fetch(FEED_URL))
-    seen = load_seen()
-
-    if seen is None and not ANNOUNCE_EXISTING:
-        # First run: remember what's already there instead of spamming the channel
-        save_seen({p["id"] for p in posts})
-        print(f"First run: marked {len(posts)} existing posts as seen, nothing sent.")
-        return 0
-
-    seen = seen or set()
-    new = [p for p in posts if p["id"] not in seen]
-    for p in new:
-        send(p)
-        seen.add(p["id"])
-        save_seen(seen)  # save after each post so a crash never double-posts
+    posts = parse_feed(fetch(FEED_URL))                 # oldest first
+    state = load_state()
+    sent = 0
+    for p in posts:
+        mid = state.get(p["id"])
+        if mid:
+            exists = message_exists(mid)
+            if exists is not False:                      # still there (or unknown) -> leave it
+                continue
+            print(f"Deleted in Discord, reposting: {p['title']}")
+        if sent >= MAX_PER_RUN:
+            print("Limit for this run reached – the rest follows next run.")
+            break
+        state[p["id"]] = send(p)
+        save_state(state)                                # save after each post so a crash never double-posts
         print(f"Sent: {p['title']}")
+        sent += 1
         time.sleep(1)
 
-    if not new:
-        print("No new posts.")
+    if not sent:
+        print("Channel is up to date.")
     return 0
 
 
