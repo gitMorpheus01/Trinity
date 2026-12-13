@@ -27,7 +27,6 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           TRINITY_AVATAR_URL: ${{ vars.TRINITY_AVATAR_URL }}
-          FEED_URL: ${{ vars.FEED_URL }}
         run: python trinity.py
 
       - name: Save state
